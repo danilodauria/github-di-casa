@@ -1,0 +1,293 @@
+    def crea(self, nome, descrizione, ramo):
+        s, r = self.api("POST", "/user/repos", {"name": nome, "description": (descrizione or "")[:250],
+                                                 "private": False, "default_branch": ramo or "main"})
+        if s not in (200, 201):
+            raise Errore("non riesco a creare il repository: %s" % r.get("message", s))
+
+    def release(self, nome):
+        tutte, pagina = [], 1
+        while True:
+            s, r = self.api("GET", "/repos/%s/%s/releases?limit=50&page=%d" % (self.utente, nome, pagina))
+            if s != 200 or not r:
+                return tutte
+            tutte += r
+            if len(r) < 50:
+                return tutte
+            pagina += 1
+
+    def crea_release(self, nome, rel):
+        s, r = self.api("POST", "/repos/%s/%s/releases" % (self.utente, nome), {
+            "tag_name": rel["tag_name"], "target_commitish": rel.get("target_commitish") or "",
+            "name": rel.get("name") or rel["tag_name"], "body": rel.get("body") or "",
+            "draft": False, "prerelease": bool(rel.get("prerelease"))})
+        if s not in (200, 201):
+            raise Errore("versione %s: %s" % (rel["tag_name"], r.get("message", s)))
+        return r
+
+    def carica_allegato(self, nome, id_rel, nome_file, percorso):
+        confine = uuid.uuid4().hex
+        with open(percorso, "rb") as f:
+            dati = f.read()
+        corpo = (("--%s\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"%s\"\r\n"
+                  "Content-Type: application/octet-stream\r\n\r\n") % (confine, nome_file)).encode() \
+            + dati + ("\r\n--%s--\r\n" % confine).encode()
+        s, r = self.api("POST", "/repos/%s/%s/releases/%d/assets?name=%s" % (
+            self.utente, nome, id_rel, urllib.parse.quote(nome_file)), grezzo=corpo,
+            tipo="multipart/form-data; boundary=" + confine)
+        if s not in (200, 201):
+            raise Errore("allegato %s: %s" % (nome_file, r.get("message", s)))
+
+
+# --------------------------------------------------------------------- invio
+def invia(sorgente, fj):
+    """Porta rami ed etichette da un repository locale al GitHub di casa.
+    Mai forzato: quello che in casa è diverso resta com'è e viene segnalato."""
+    r = git("-c", "credential.helper=", "push", "--porcelain", fj.url(os.path.basename(sorgente)[:-4], con_token=True),
+            "refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*",
+            cwd=sorgente, segreti=(fj.token,), controlla=False)
+    nuovi, aggiornati, respinti = 0, 0, []
+    for riga in r.stdout.splitlines():
+        if "\t" not in riga:
+            continue
+        segno, ref = riga[0], riga.split("\t")[1].split(":")[-1]
+        if segno == "*":
+            nuovi += 1
+        elif segno in " +":
+            aggiornati += 1
+        elif segno == "!":
+            respinti.append(ref.replace("refs/heads/", "ramo ").replace("refs/tags/", "etichetta "))
+    if r.returncode != 0 and not respinti:
+        msg = (r.stderr or "").replace(fj.token, "***") if fj.token else r.stderr
+        dettaglio = msg.strip()[-300:] or "git push non riuscito (codice %d, nessun messaggio da git)" % r.returncode
+        raise Errore("invio non riuscito: %s" % dettaglio)
+    return nuovi, aggiornati, respinti
+
+
+def sincronizza_release(nome, gh, fj, modo="ultima"):
+    gh_rel = gh.release(nome)
+    if gh_rel is None:
+        return "versioni non controllate (GitHub non risponde alle richieste: riprova più tardi)"
+    casa = {r["tag_name"]: r for r in fj.release(nome)}
+    nuove, allegati = 0, 0
+    pubblicate = sorted([x for x in gh_rel if not x.get("draft")], key=lambda x: x.get("created_at") or "")
+    if modo == "tutti":
+        con_allegati = {x["tag_name"] for x in pubblicate}
+    elif modo == "nessuno":
+        con_allegati = set()
+    else:                            # «ultima»: la versione più recente che ha allegati
+        ultime = [x for x in pubblicate if x.get("assets")]
+        con_allegati = {ultime[-1]["tag_name"]} if ultime else set()
+    for rel in pubblicate:
+        if rel["tag_name"] not in casa:
+            casa[rel["tag_name"]] = fj.crea_release(nome, rel)
+            nuove += 1
+        if rel["tag_name"] not in con_allegati:
+            continue
+        presenti = {a["name"] for a in casa[rel["tag_name"]].get("assets") or []}
+        for a in rel.get("assets") or []:
+            if a["name"] in presenti:
+                continue
+            scrivi("    scarico %s %s (%.0f MB)…" % (rel["tag_name"], a["name"], (a.get("size") or 0) / 1048576.0),
+                   avanzamento=True)
+            with tempfile.NamedTemporaryFile(delete=False) as tmp:
+                try:
+                    with urllib.request.urlopen(a["browser_download_url"], timeout=900) as r:
+                        shutil.copyfileobj(r, tmp, 1 << 20)
+                    tmp.close()
+                    fj.carica_allegato(nome, casa[rel["tag_name"]]["id"], a["name"], tmp.name)
+                    allegati += 1
+                    if nome in PAGINE_DA_RELEASE:
+                        pre, suf, _ = PAGINE_DA_RELEASE[nome]
+                        if a["name"].startswith(pre) and a["name"].endswith(suf):
+                            dest = os.path.join(BASE, "pagine-release", nome)
+                            os.makedirs(dest, exist_ok=True)
+                            shutil.copy(tmp.name, os.path.join(dest, a["name"]))
+                finally:
+                    os.unlink(tmp.name)
+    if nome in PAGINE_DA_RELEASE:   # la pagina va presa dall'allegato dell'ultima versione
+        scarica_pagina_release(nome, gh_rel)
+    parti = []
+    if nuove:
+        parti.append("%d versioni nuove" % nuove)
+    if allegati:
+        parti.append("%d allegati scaricati" % allegati)
+    return ", ".join(parti)
+
+
+def scarica_pagina_release(nome, gh_rel):
+    pre, suf, _ = PAGINE_DA_RELEASE[nome]
+    dest = os.path.join(BASE, "pagine-release", nome)
+    for rel in sorted(gh_rel, key=lambda x: x.get("created_at") or "", reverse=True):
+        if rel.get("draft") or rel.get("prerelease"):
+            continue
+        for a in rel.get("assets") or []:
+            if a["name"].startswith(pre) and a["name"].endswith(suf):
+                f = os.path.join(dest, a["name"])
+                if not os.path.exists(f):
+                    os.makedirs(dest, exist_ok=True)
+                    with urllib.request.urlopen(a["browser_download_url"], timeout=900) as r, open(f + ".tmp", "wb") as o:
+                        shutil.copyfileobj(r, o, 1 << 20)
+                    os.replace(f + ".tmp", f)
+                with open(os.path.join(dest, "ULTIMA"), "w") as o:
+                    o.write(a["name"])
+                return
+
+
+# --------------------------------------------------------------------- comandi
+def elenco_repository(gh, fj):
+    da_github = gh.elenco()
+    if da_github is None:
+        nomi = sorted(set(fj.elenco()))
+        return {n: {} for n in nomi}, False
+    return {n: i for n, i in da_github.items() if not i.get("fork")}, True
+
+
+def controlla(cfg, gh, fj):
+    """Restituisce l'elenco delle novità su GitHub rispetto a casa."""
+    novita = []
+    repos, _ = elenco_repository(gh, fj)
+    for nome in sorted(repos, key=str.lower):
+        su_gh = leggi_refs(gh.url(nome))
+        if su_gh is None:
+            continue
+        su_casa = leggi_refs(fj.url(nome)) if fj.repo(nome) else None
+        if su_casa is None:
+            novita.append("%s: repository nuovo" % nome)
+            continue
+        diversi = [r for r, sha in su_gh.items() if su_casa.get(r) != sha]
+        if diversi:
+            rami = sum(1 for r in diversi if r.startswith("refs/heads/"))
+            tag = len(diversi) - rami
+            pezzi = []
+            if rami:
+                pezzi.append("%d rami con modifiche" % rami)
+            if tag:
+                pezzi.append("%d versioni nuove" % tag)
+            novita.append("%s: %s" % (nome, ", ".join(pezzi)))
+    return novita
+
+
+def sincronizza(cfg, gh, fj):
+    repos, completo = elenco_repository(gh, fj)
+    if not completo:
+        scrivi("Nota: GitHub non dà l'elenco dei repository in questo momento; controllo quelli già in casa.")
+    problemi = 0
+    for nome in sorted(repos, key=str.lower):
+        info = repos[nome]
+        scrivi("• %s" % nome, avanzamento=True)
+        try:
+            specchio = os.path.join(BASE, "specchi-github", nome + ".git")
+            aggiorna_specchio(specchio, gh.url(nome))
+            esistente = fj.repo(nome)
+            if esistente and esistente.get("mirror"):
+                scrivi("    è una copia specchio automatica di Forgejo: si aggiorna da sola")
+                continue
+            if not esistente:
+                ramo = info.get("default_branch") or git("symbolic-ref", "--short", "HEAD", cwd=specchio).stdout.strip()
+                fj.crea(nome, info.get("description"), ramo)
+                scrivi("    repository nuovo creato in casa")
+            nuovi, agg, respinti = invia(specchio, fj)
+            if nuovi or agg:
+                scrivi("    scaricati: %d rami/etichette nuovi, %d aggiornati" % (nuovi, agg))
+            for r in respinti:
+                problemi += 1
+                scrivi("    ATTENZIONE: %s è stato modificato sia in casa sia su GitHub: lasciato com'era in casa" % r)
+            esito = sincronizza_release(nome, gh, fj, cfg.get("allegati", "ultima"))
+            if esito:
+                scrivi("    " + esito)
+            if not (nuovi or agg or respinti or esito):
+                scrivi("    già aggiornato")
+        except Errore as e:
+            problemi += 1
+            scrivi("    ERRORE: %s" % e)
+    return problemi
+
+
+def costruisci_pagine(cfg, fj):
+    """Rifà le pagine locali dal GitHub di casa: il sito alla radice, ogni progetto in /nome/."""
+    dest = cfg["cartella_pagine"]
+    nuovo = dest + ".nuovo"
+    shutil.rmtree(nuovo, ignore_errors=True)
+    os.makedirs(nuovo)
+    sito_utente = cfg["utente_github"] + ".github.io"
+    nomi = fj.elenco()
+    fatti = []
+    for nome in sorted(nomi, key=lambda n: (n != sito_utente, n.lower())):
+        try:
+            casa = os.path.join(BASE, "specchi-casa", nome + ".git")
+            aggiorna_specchio(casa, fj.url(nome))
+            if git("rev-parse", "--verify", "-q", "HEAD", cwd=casa, controlla=False).returncode != 0:
+                continue
+            arrivo = nuovo if nome == sito_utente else os.path.join(nuovo, nome)
+            if nome in PAGINE_DA_RELEASE and estrai_pagina_release(nome, arrivo):
+                fatti.append(nome)
+                continue
+            cartella = scegli_cartella(casa, nome)
+            if cartella is None:
+                continue
+            estrai(casa, cartella, arrivo)
+            fatti.append(nome)
+        except Errore as e:
+            scrivi("    pagina di %s non aggiornata: %s" % (nome, e))
+    vecchio = dest + ".vecchio"
+    shutil.rmtree(vecchio, ignore_errors=True)
+    for prova in range(10):
+        try:
+            if os.path.exists(dest):
+                os.rename(dest, vecchio)
+            os.rename(nuovo, dest)
+            break
+        except OSError:
+            if prova == 9:
+                raise Errore("non riesco a sostituire le pagine (una finestra le sta usando?)")
+            time.sleep(1)
+    shutil.rmtree(vecchio, ignore_errors=True)
+    scrivi("Pagine locali aggiornate (%d): http://localhost:8080" % len(fatti))
+
+
+def scegli_cartella(casa, nome):
+    def c_e(p):
+        return git("cat-file", "-e", "HEAD:" + p, cwd=casa, controlla=False).returncode == 0
+    if nome in PAGINE_DA_RELEASE and c_e(PAGINE_DA_RELEASE[nome][2] + "/index.html"):
+        return PAGINE_DA_RELEASE[nome][2]
+    for c in ("sito", "docs"):
+        if c_e(c + "/index.html"):
+            return c
+    return "" if c_e("index.html") else None
+
+
+def estrai(casa, cartella, arrivo):
+    albero = "HEAD:" + cartella if cartella else "HEAD"
+    r = subprocess.run(["git", "archive", "--format=tar", albero], cwd=casa, capture_output=True, **OPZIONI_AVVIO)
+    if r.returncode != 0:
+        messaggio_git = r.stderr.decode(errors="replace").strip()[-200:]
+        if not messaggio_git:
+            messaggio_git = "git archive non riuscito (codice %d, nessun messaggio da git)" % r.returncode
+        raise Errore(messaggio_git)
+    os.makedirs(arrivo, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(r.stdout)) as t:
+        membri = [m for m in t.getmembers() if m.name.split("/")[0] not in ESCLUSI_DALLE_PAGINE]
+        if sys.version_info >= (3, 12):
+            t.extractall(arrivo, members=membri, filter="data")
+        else:
+            t.extractall(arrivo, members=membri)
+
+
+def estrai_pagina_release(nome, arrivo):
+    d = os.path.join(BASE, "pagine-release", nome)
+    try:
+        with open(os.path.join(d, "ULTIMA")) as f:
+            z = os.path.join(d, f.read().strip())
+        with zipfile.ZipFile(z) as zf:
+            os.makedirs(arrivo, exist_ok=True)
+            zf.extractall(arrivo)
+        return True
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
+def da_archivio(cartella, fj):
+    """Primo caricamento senza Internet, dai .bundle di un archivio."""
+    stato = {}
+    try:
+        with open(os.path.join(cartella, "stato-archivio.json"), encoding="utf-8") as f:
