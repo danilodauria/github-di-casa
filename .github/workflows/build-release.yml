@@ -34,9 +34,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
+      - name: Ricompone sincronizza.py dalle parti
+        run: python scripts/componi.py
       - name: Controllo sintassi e versione
         run: |
-          python -m py_compile installa.py sincronizza.py server_pagine.py
+          python -m py_compile installa.py installa_comune.py installa_windows.py installa_windows_ps.py installa_linux.py installa_linux_servizi.py sincronizza.py server_pagine.py
           python installa.py --versione
       - name: Compila l'eseguibile
         run: |
@@ -55,9 +57,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
+      - name: Ricompone sincronizza.py dalle parti
+        run: python3 scripts/componi.py
       - name: Controllo sintassi e versione
         run: |
-          python3 -m py_compile installa.py sincronizza.py server_pagine.py
+          python3 -m py_compile installa.py installa_comune.py installa_windows.py installa_windows_ps.py installa_linux.py installa_linux_servizi.py sincronizza.py server_pagine.py
           python3 installa.py --versione
       - name: Costruisci il pacchetto Debian
         run: TAG="$TAG" bash scripts/build-deb.sh
