@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+github-di-casa_*_all/
+GitHubDiCasa-Linux.deb
+GitHubDiCasa-Windows.exe
