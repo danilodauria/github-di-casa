@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+# =====================================================================
+#  sincronizza.py — il motore del «GitHub di casa» di Danilo D'Auria
+#
+#  Funziona su Linux (Debian e derivate, con Forgejo) e su Windows 10/11 (con Gitea:
+#  stessa famiglia di programmi, stessa interfaccia, stesse funzioni).
+#  Il GitHub di casa (Forgejo/Gitea + pagine locali) funziona SEMPRE offline.
+#  Quando c'è linea, questo programma:
+#    1. controlla su GitHub se ci sono novità (commit, versioni, repository nuovi);
+#    2. su comando le scarica nel GitHub di casa: codice, rami, etichette,
+#       pagine «Releases» con i loro allegati;
+#    3. rifà le pagine web locali (il sito e ogni progetto), che così
+#       girano offline aggiornate su http://localhost:8080
+#
+#  Non cancella e non sovrascrive mai nulla in casa: se un ramo è stato
+#  modificato in casa e anche su GitHub, lo segnala e lo lascia com'è.
+#
+#  Uso (di solito lo fanno il pulsante e il controllo automatico):
+#    python3 sincronizza.py                 scarica tutte le novità
+#    python3 sincronizza.py --controlla     dice solo se ci sono novità
+#    python3 sincronizza.py --pagine        rifà solo le pagine locali
+#    python3 sincronizza.py --da-archivio CARTELLA
+#                                           primo caricamento senza Internet,
+#                                           dai file .bundle dell'archivio
+#  Opzioni: --gui (finestre grafiche), --notifica (avviso sul desktop)
+# =====================================================================
+import argparse
+import datetime
+import glob
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import zipfile
+
+NOME = "GitHub di casa"
+WINDOWS = os.name == "nt"
+# Su Windows ogni comando lanciato (git, ecc.) è un programma a console: senza
+# queste opzioni Windows apre una finestra DOS nera a ogni chiamata e ruba il
+# fuoco al lavoro in corso. CREATE_NO_WINDOW la nasconde; BELOW_NORMAL_PRIORITY_CLASS
+# mette i comandi in secondo piano, così il PC resta pronto per il resto.
+OPZIONI_AVVIO = {}
+if WINDOWS:
+    OPZIONI_AVVIO["creationflags"] = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000))
+if WINDOWS:
+    BASE = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "github-di-casa")
+    FILE_CONFIG = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "github-di-casa", "config.json")
+else:
+    BASE = os.path.join(os.path.expanduser("~"), ".local", "share", "github-di-casa")
+    FILE_CONFIG = os.path.join(os.path.expanduser("~"), ".config", "github-di-casa", "config.json")
+PREDEFINITI = {
+    "utente_github": "danilodauria",
+    "token_github": "",                      # facoltativo: alza il limite di richieste di GitHub
+    "forgejo_url": "http://127.0.0.1:3000",
+    "forgejo_utente": "",
+    "forgejo_token": "",
+    "cartella_pagine": os.path.join(BASE, "pagine", "pubblico") if WINDOWS else "/var/www/danilodauria/pubblico",
+    "automatico": False,                     # True = il controllo periodico scarica anche da solo
+    # Allegati delle «Releases» (pacchetti .exe, .deb, .zip…), che possono pesare
+    # centinaia di MB per versione:
+    #   "ultima"  = solo quelli della versione più recente di ogni progetto (consigliato)
+    #   "tutti"   = di tutte le versioni (possono servire molti GB e alcune ore)
+    #   "nessuno" = nessun allegato (note e numeri di versione vengono copiati lo stesso)
+    "allegati": "ultima",
+}
+# Progetti la cui pagina web GitHub la prende dallo zip allegato all'ultima versione
+PAGINE_DA_RELEASE = {"professore-digitale": ("sito-", ".zip", "src/web")}
+ESCLUSI_DALLE_PAGINE = (".github", "node_modules")
+
+resoconto = []
+_gui = None
+
+
+# --------------------------------------------------------------------- utilità
+class Errore(Exception):
+    pass
+
+
+def scrivi(testo, avanzamento=False):
+    try:
+        print(testo, flush=True)
+    except (OSError, ValueError, UnicodeError, AttributeError):
+        pass                      # con pythonw non c'è una console: va bene così
+    resoconto.append(testo)
+    if _gui is None:
+        return
+    if hasattr(_gui, "put"):      # finestra di Windows: riceve tutte le righe
+        _gui.put(testo)
+    elif avanzamento:             # zenity su Linux: solo le righe di avanzamento
+        try:
+            _gui.stdin.write(("# " + testo.strip() + "\n").encode())
+            _gui.stdin.flush()
+        except OSError:
+            pass
+
+
+def carica_config():
+    cfg = dict(PREDEFINITI)
+    try:
+        with open(FILE_CONFIG, encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def git(*argomenti, cwd=None, segreti=(), controlla=True):
+    amb = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    r = subprocess.run(["git", *argomenti], cwd=cwd, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", env=amb, **OPZIONI_AVVIO)
+    if controlla and r.returncode != 0:
+        msg = (r.stderr or r.stdout or "").strip()
+        for s in segreti:
+            if s:
+                msg = msg.replace(s, "***")
+        if not msg:                  # git a volte fallisce senza scrivere nulla: almeno il motivo c'è
+            comando = " ".join(str(x) for x in argomenti[:2])
+            msg = "git %s non riuscito (codice %d, nessun messaggio da git)" % (comando, r.returncode)
+        raise Errore(msg[-400:])
+    return r
+
+
+def http(url, metodo="GET", dati=None, intestazioni=None, timeout=60):
+    req = urllib.request.Request(url, method=metodo, data=dati)
+    for k, v in (intestazioni or {}).items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read() or b""
+    except (urllib.error.URLError, OSError) as e:
+        raise Errore("rete: %s" % e)
+
+
+MOTIVO_NO_LINEA = ""
+
+
+def c_e_linea():
+    """Prova due strade (Python e Git), con tre tentativi: una rete lenta
+    o appena svegliata non deve far credere che GitHub sia irraggiungibile."""
+    global MOTIVO_NO_LINEA
+    motivi = []
+    for tentativo in range(3):
+        try:
+            s, _ = http("https://github.com/", metodo="HEAD", timeout=30,
+                        intestazioni={"User-Agent": "github-di-casa"})
+            if s < 500:
+                return True
+            motivi.append("GitHub risponde %d" % s)
+        except Errore as e:
+            motivi.append(str(e))
+        r = git("ls-remote", "--heads", "https://github.com/danilodauria/danilodauria.github.io.git",
+                controlla=False)
+        if r.returncode == 0:
+            return True
+        dettaglio = (r.stderr or r.stdout or "").strip()[-200:] or "codice %d, nessun messaggio" % r.returncode
+        motivi.append("git: " + dettaglio)
+        time.sleep(5)
+    MOTIVO_NO_LINEA = motivi[-1] if motivi else ""
+    return False
+
+
+def leggi_refs(url):
+    """Rami ed etichette di un repository remoto: {ref: sha}."""
+    r = git("ls-remote", "--heads", "--tags", url, controlla=False)
+    if r.returncode != 0:
+        return None
+    refs = {}
+    for riga in r.stdout.splitlines():
+        sha, _, ref = riga.partition("\t")
+        if ref and not ref.endswith("^{}"):
+            refs[ref] = sha
+    return refs
+
+
+def aggiorna_specchio(dest, url, segreti=()):
+    if os.path.isdir(dest):
+        git("remote", "set-url", "origin", url, cwd=dest, segreti=segreti)
+        git("remote", "update", "--prune", cwd=dest, segreti=segreti)
+    else:
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        git("clone", "--quiet", "--mirror", url, dest, segreti=segreti)
+
+
+# --------------------------------------------------------------------- GitHub
+class GitHub:
+    def __init__(self, cfg):
+        self.utente = cfg["utente_github"]
+        self.token = cfg.get("token_github", "")
+
+    def url(self, nome):
+        return "https://github.com/%s/%s.git" % (self.utente, nome)
+
+    def api(self, percorso):
+        intest = {"Accept": "application/vnd.github+json", "User-Agent": "github-di-casa"}
+        if self.token:
+            intest["Authorization"] = "Bearer " + self.token
+        try:
+            s, corpo = http("https://api.github.com" + percorso, intestazioni=intest, timeout=30)
+        except Errore:
+            return None
+        if s != 200:
+            return None
+        return json.loads(corpo)
+
+    def elenco(self):
+        """{nome: info} di tutti i repository pubblici, o None se l'API non risponde."""
+        tutti, pagina = {}, 1
+        while True:
+            dati = self.api("/users/%s/repos?per_page=100&type=owner&page=%d" % (self.utente, pagina))
+            if dati is None:
+                return None if not tutti else tutti
+            for r in dati:
+                tutti[r["name"]] = r
+            if len(dati) < 100:
+                return tutti
+            pagina += 1
+
+    def release(self, nome):
+        tutte, pagina = [], 1
+        while True:
+            dati = self.api("/repos/%s/%s/releases?per_page=100&page=%d" % (self.utente, nome, pagina))
+            if dati is None:
+                return None if not tutte else tutte
+            tutte += dati
+            if len(dati) < 100:
+                return tutte
+            pagina += 1
+
+
+# --------------------------------------------------------------------- Forgejo
+class Forgejo:
+    def __init__(self, cfg):
+        self.base = cfg["forgejo_url"].rstrip("/")
+        self.utente = cfg["forgejo_utente"]
+        self.token = cfg["forgejo_token"]
+
+    def api(self, metodo, percorso, dati=None, grezzo=None, tipo="application/json"):
+        intest = {"Authorization": "token " + self.token}
+        corpo = grezzo
+        if dati is not None:
+            corpo = json.dumps(dati).encode()
+        if corpo is not None:
+            intest["Content-Type"] = tipo
+        s, r = http(self.base + "/api/v1" + percorso, metodo, corpo, intest, timeout=900)
+        try:
+            return s, (json.loads(r) if r else {})
+        except ValueError:
+            return s, {}
+
+    def attivo(self):
+        try:
+            s, _ = http(self.base + "/api/healthz", timeout=10)
+            return s == 200
+        except Errore:
+            return False
+
+    def url(self, nome, con_token=False):
+        u = urllib.parse.urlsplit(self.base)
+        rete = u.netloc
+        if con_token:
+            rete = "%s:%s@%s" % (urllib.parse.quote(self.utente, safe=""),
+                                 urllib.parse.quote(self.token, safe=""), u.netloc)
+        return "%s://%s/%s/%s.git" % (u.scheme, rete, self.utente, nome)
+
+    def repo(self, nome):
+        s, r = self.api("GET", "/repos/%s/%s" % (self.utente, nome))
+        return r if s == 200 else None
+
+    def elenco(self):
+        nomi, pagina = [], 1
+        while True:
+            s, r = self.api("GET", "/users/%s/repos?limit=50&page=%d" % (self.utente, pagina))
+            if s != 200 or not r:
+                return nomi
+            nomi += [x["name"] for x in r]
+            if len(r) < 50:
+                return nomi
+            pagina += 1
