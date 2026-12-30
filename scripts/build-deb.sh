@@ -2,6 +2,7 @@
 # Costruisce il pacchetto Debian di GitHub di casa. Autore: Danilo D'Auria - licenza MIT.
 set -eu
 TAG="${TAG:-${GITHUB_REF_NAME:-v1.0.0}}"
+python3 scripts/componi.py
 VER="${TAG#v}"
 PKG="github-di-casa_${VER}_all"
 rm -rf "$PKG" GitHubDiCasa-Linux.deb
@@ -11,7 +12,9 @@ mkdir -p "$PKG/DEBIAN" \
          "$PKG/usr/share/applications" \
          "$PKG/usr/share/doc/github-di-casa"
 
-cp installa.py sincronizza.py server_pagine.py "$PKG/usr/share/github-di-casa/"
+cp installa.py installa_comune.py installa_windows.py installa_windows_ps.py \
+   installa_linux.py installa_linux_servizi.py sincronizza.py server_pagine.py \
+   "$PKG/usr/share/github-di-casa/"
 cp LICENSE README.md "$PKG/usr/share/doc/github-di-casa/"
 
 printf '%s\n' '#!/bin/sh' 'exec python3 /usr/share/github-di-casa/installa.py "$@"' > "$PKG/usr/bin/github-di-casa-installa"
